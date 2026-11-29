@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+import json
 import time
 import os
 import re
@@ -23,8 +23,10 @@ BOOKS_PATH = DATA_DIR / "books_clean.parquet"
 BM25_PATH = DATA_DIR / "bm25_index"
 CHUNK_EMBEDDINGS_PATH = DATA_DIR / "book_chunk_embeddings.npy"
 CHUNK_BOOK_IDS_PATH = DATA_DIR / "book_chunk_to_book.npy"
+CHUNK_META_PATH = DATA_DIR / "book_chunk_embeddings_meta.json"
 
-DENSE_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+# Previous embedding model: sentence-transformers/all-MiniLM-L6-v2
+DENSE_MODEL_NAME = "sentence-transformers/multi-qa-mpnet-base-cos-v1"
 CROSS_ENCODER_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 RETRIEVE_K = 50
 FUSED_CANDIDATES = 30
@@ -52,6 +54,7 @@ class BookSearch:
             BM25_PATH,
             CHUNK_EMBEDDINGS_PATH,
             CHUNK_BOOK_IDS_PATH,
+            CHUNK_META_PATH,
         )
         missing = [str(path) for path in required_paths if not path.exists()]
         if missing:
@@ -76,13 +79,16 @@ class BookSearch:
         self.bm25 = bm25s.BM25.load(str(BM25_PATH), load_corpus=False, mmap=True)
         self.chunk_embeddings = np.load(CHUNK_EMBEDDINGS_PATH, mmap_mode="r")
         self.chunk_to_book = np.load(CHUNK_BOOK_IDS_PATH, mmap_mode="r")
+        chunk_meta = json.loads(CHUNK_META_PATH.read_text(encoding="utf-8"))
+        embedding_model_name = chunk_meta.get("model_name", DENSE_MODEL_NAME)
 
         if len(self.chunk_embeddings) != len(self.chunk_to_book):
             raise ValueError("Chunk embeddings and chunk-to-book map do not align")
         if len(self.chunk_to_book) == 0 or int(self.chunk_to_book.max()) >= len(self.books):
             raise ValueError("Chunk-to-book map contains invalid book row IDs")
 
-        self.dense_model = SentenceTransformer(DENSE_MODEL_NAME)
+        # Use the encoder recorded with the saved vectors so their dimensions match.
+        self.dense_model = SentenceTransformer(embedding_model_name)
         self.cross_encoder = CrossEncoder(CROSS_ENCODER_NAME)
         self.rerank_texts = (
             self.books[["title", "author", "summary"]]
@@ -134,14 +140,17 @@ class BookSearch:
             dense_book_ids = eligible_book_ids
 
         started = time.perf_counter()
+        # For a recognized author-name query, retrieve the full BM25 ranking
         bm25_ids, bm25_scores = self.bm25.retrieve(
-            bm25s.tokenize(query), k=len(self.books) if genre else RETRIEVE_K
+            bm25s.tokenize(query),
+            k=len(self.books) if genre or len(author_matches) else RETRIEVE_K,
         )
         bm25_ms = (time.perf_counter() - started) * 1000
         bm25_ranked = [
             (int(row_id), float(score))
             for row_id, score in zip(bm25_ids[0], bm25_scores[0])
             if int(row_id) in eligible_book_id_set
+            and (not len(author_matches) or int(row_id) in author_match_set)
         ]
         bm25_ranked = bm25_ranked[:RETRIEVE_K]
 
